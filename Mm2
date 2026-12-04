@@ -1,0 +1,404 @@
+-- MM2 Aim + ESP + Role GUI
+-- Lua (Roblox executor), клиентский скрипт
+-- Работает через: RoleSelection GUI parse, tool detection, camera aim
+-- Требует: executor с Drawing API, mousemoverel, getconnections
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local Camera = Workspace.CurrentCamera
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ===== CONFIG =====
+local Config = {
+    aim_enabled = false,
+    aim_key = Enum.UserInputType.MouseButton2,
+    aim_fov = 120,
+    aim_smooth = 0.35,
+    aim_part = "Head", -- "Head" | "HumanoidRootPart"
+    esp_enabled = true,
+    esp_roles = true,
+    esp_boxes = true,
+    esp_names = true,
+    esp_tracers = false,
+    esp_refresh = 0.1,
+}
+
+-- ===== ROLE DETECTION =====
+-- MM2 выдаёт роль через RoleSelection GUI (TextLabel с именем роли).
+-- Парсим клиентский GUI всех игроков + инструменты в руках.
+local RoleCache = {} -- [player] = {role=..., time=...}
+
+local function detect_role(player)
+    if player == LocalPlayer then return "Local" end
+
+    -- 1) RoleSelection GUI (если ещё висит)
+    local pg = player:FindFirstChild("PlayerGui")
+    if pg then
+        local rs = pg:FindFirstChild("RoleSelection")
+        if rs then
+            for _, d in ipairs(rs:GetDescendants()) do
+                if d:IsA("TextLabel") and d.Text ~= "" then
+                    local t = d.Text:lower()
+                    if t:find("murderer") then return "Murderer" end
+                    if t:find("sheriff") then return "Sheriff" end
+                    if t:find("innocent") then return "Innocent" end
+                end
+            end
+        end
+    end
+
+    -- 2) Инструменты в руках (костыль, но работает в большинстве раундов)
+    local char = player.Character
+    if char then
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        local tool = char:FindFirstChildOfClass("Tool")
+        if tool then
+            local n = tool.Name:lower()
+            if n:find("knife") or n:find("murder") then return "Murderer" end
+            if n:find("gun") or n:find("sheriff") then return "Sheriff" end
+        end
+    end
+
+    return "Innocent"
+end
+
+local function refresh_roles()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            RoleCache[p] = { role = detect_role(p), time = os.clock() }
+        end
+    end
+end
+
+-- ===== ESP =====
+local EspObjects = {}
+
+local function clear_esp(player)
+    local objs = EspObjects[player]
+    if objs then
+        for _, o in pairs(objs) do
+            if typeof(o) == "Instance" then o:Destroy() else pcall(function() o:Remove() end) end
+        end
+        EspObjects[player] = nil
+    end
+end
+
+local function draw_esp(player)
+    clear_esp(player)
+    local char = player.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local head = char:FindFirstChild("Head")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hrp or not hum or hum.Health <= 0 then return end
+
+    local role = RoleCache[player] and RoleCache[player].role or "Innocent"
+    local color = Color3.fromRGB(0, 255, 0)
+    if role == "Murderer" then color = Color3.fromRGB(255, 0, 0)
+    elseif role == "Sheriff" then color = Color3.fromRGB(0, 150, 255)
+    elseif role == "Innocent" then color = Color3.fromRGB(0, 255, 0) end
+
+    local objs = {}
+
+    if Config.esp_boxes and Drawing then
+        local box = Drawing.new("Square")
+        box.Thickness = 1
+        box.Color = color
+        box.Filled = false
+        box.Visible = false
+        objs.box = box
+    end
+
+    if Config.esp_names and Drawing then
+        local name = Drawing.new("Text")
+        name.Size = 14
+        name.Center = true
+        name.Outline = true
+        name.Color = color
+        name.Visible = false
+        objs.name = name
+    end
+
+    if Config.esp_tracers and Drawing then
+        local tracer = Drawing.new("Line")
+        tracer.Thickness = 1
+        tracer.Color = color
+        tracer.Visible = false
+        objs.tracer = tracer
+    end
+
+    EspObjects[player] = objs
+end
+
+local function update_esp()
+    for player, objs in pairs(EspObjects) do
+        local char = player.Character
+        if not char or not objs then
+            clear_esp(player)
+            continue
+        end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        local head = char:FindFirstChild("Head")
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if not hrp or not head or not hum or hum.Health <= 0 then
+            for _, o in pairs(objs) do
+                pcall(function() o.Visible = false end)
+            end
+            continue
+        end
+
+        local role = RoleCache[player] and RoleCache[player].role or "Innocent"
+        local color = Color3.fromRGB(0, 255, 0)
+        if role == "Murderer" then color = Color3.fromRGB(255, 0, 0)
+        elseif role == "Sheriff" then color = Color3.fromRGB(0, 150, 255) end
+
+        if objs.box then
+            local tl, br = Camera:WorldToViewportPoint(hrp.Position + Vector3.new(0, 3, 0))
+            local _, _ = tl, br
+            local pos, on = Camera:WorldToViewportPoint(hrp.Position)
+            if on then
+                local dist = (Camera.CFrame.Position - hrp.Position).Magnitude
+                local h = math.clamp(1200 / dist, 20, 200)
+                local w = h / 2
+                objs.box.Size = Vector2.new(w, h)
+                objs.box.Position = Vector2.new(pos.X - w / 2, pos.Y - h / 2)
+                objs.box.Color = color
+                objs.box.Visible = true
+            else
+                objs.box.Visible = false
+            end
+        end
+
+        if objs.name then
+            local pos, on = Camera:WorldToViewportPoint(head.Position + Vector3.new(0, 1.5, 0))
+            if on then
+                objs.name.Text = player.Name .. " [" .. role .. "]"
+                objs.name.Position = Vector2.new(pos.X, pos.Y)
+                objs.name.Color = color
+                objs.name.Visible = true
+            else
+                objs.name.Visible = false
+            end
+        end
+
+        if objs.tracer then
+            local pos, on = Camera:WorldToViewportPoint(hrp.Position)
+            if on then
+                objs.tracer.From = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y)
+                objs.tracer.To = Vector2.new(pos.X, pos.Y)
+                objs.tracer.Color = color
+                objs.tracer.Visible = true
+            else
+                objs.tracer.Visible = false
+            end
+        end
+    end
+end
+
+-- ===== AIMBOT =====
+local aiming = false
+
+local function get_target()
+    local best = nil
+    local best_dist = math.huge
+    local center = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p == LocalPlayer then continue end
+        local char = p.Character
+        if not char then continue end
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        local part = char:FindFirstChild(Config.aim_part)
+        if not hum or hum.Health <= 0 or not part then continue end
+        local pos, on = Camera:WorldToViewportPoint(part.Position)
+        if not on then continue end
+        local screen = Vector2.new(pos.X, pos.Y)
+        local dist = (screen - center).Magnitude
+        if dist > Config.aim_fov then continue end
+        if dist < best_dist then
+            best_dist = dist
+            best = part
+        end
+    end
+    return best
+end
+
+local function aim_step()
+    if not Config.aim_enabled or not aiming then return end
+    local part = get_target()
+    if not part then return end
+    local target = part.Position
+    local current = Camera.CFrame
+    local desired = CFrame.lookAt(current.Position, target)
+    local alpha = 1 - Config.aim_smooth
+    Camera.CFrame = current:Lerp(desired, alpha)
+end
+
+UserInputService.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.UserInputType == Config.aim_key then aiming = true end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Config.aim_key then aiming = false end
+end)
+
+-- ===== GUI =====
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "MM2_GUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+local Frame = Instance.new("Frame")
+Frame.Size = UDim2.new(0, 260, 0, 330)
+Frame.Position = UDim2.new(0, 20, 0, 100)
+Frame.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+Frame.BorderSizePixel = 0
+Frame.Active = true
+Frame.Draggable = true
+Frame.Parent = ScreenGui
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, 0, 0, 30)
+Title.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+Title.Text = "MM2 Aim + ESP"
+Title.TextColor3 = Color3.fromRGB(200, 200, 220)
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 14
+Title.Parent = Frame
+
+local function make_toggle(text, y, get, set)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 240, 0, 28)
+    btn.Position = UDim2.new(0, 10, 0, y)
+    btn.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+    btn.TextColor3 = Color3.fromRGB(200, 200, 220)
+    btn.Font = Enum.Font.Gotham
+    btn.TextSize = 12
+    btn.Text = text .. ": " .. (get() and "ON" or "OFF")
+    btn.Parent = Frame
+    btn.MouseButton1Click:Connect(function()
+        set(not get())
+        btn.Text = text .. ": " .. (get() and "ON" or "OFF")
+    end)
+    return btn
+end
+
+make_toggle("Aim Enabled", 40, function() return Config.aim_enabled end, function(v) Config.aim_enabled = v end)
+make_toggle("ESP Enabled", 72, function() return Config.esp_enabled end, function(v) Config.esp_enabled = v end)
+make_toggle("ESP Roles", 104, function() return Config.esp_roles end, function(v) Config.esp_roles = v end)
+make_toggle("ESP Boxes", 136, function() return Config.esp_boxes end, function(v) Config.esp_boxes = v end)
+make_toggle("ESP Names", 168, function() return Config.esp_names end, function(v) Config.esp_names = v end)
+
+local fov_label = Instance.new("TextLabel")
+fov_label.Size = UDim2.new(0, 240, 0, 20)
+fov_label.Position = UDim2.new(0, 10, 0, 200)
+fov_label.BackgroundTransparency = 1
+fov_label.Text = "Aim FOV: " .. Config.aim_fov
+fov_label.TextColor3 = Color3.fromRGB(200, 200, 220)
+fov_label.Font = Enum.Font.Gotham
+fov_label.TextSize = 12
+fov_label.TextXAlignment = Enum.TextXAlignment.Left
+fov_label.Parent = Frame
+
+local fov_slider = Instance.new("TextButton")
+fov_slider.Size = UDim2.new(0, 240, 0, 8)
+fov_slider.Position = UDim2.new(0, 10, 0, 222)
+fov_slider.BackgroundColor3 = Color3.fromRGB(60, 60, 75)
+fov_slider.Parent = Frame
+
+local fov_fill = Instance.new("Frame")
+fov_fill.Size = UDim2.new(Config.aim_fov / 300, 0, 1, 0)
+fov_fill.BackgroundColor3 = Color3.fromRGB(80, 160, 255)
+fov_fill.BorderSizePixel = 0
+fov_fill.Parent = fov_slider
+
+fov_slider.MouseButton1Click:Connect(function()
+    local mx = UserInputService:GetMouseLocation().X
+    local abs = fov_slider.AbsolutePosition.X
+    local w = fov_slider.AbsoluteSize.X
+    Config.aim_fov = math.clamp(math.floor((mx - abs) / w * 300), 20, 300)
+    fov_label.Text = "Aim FOV: " .. Config.aim_fov
+    fov_fill.Size = UDim2.new(Config.aim_fov / 300, 0, 1, 0)
+end)
+
+local smooth_label = Instance.new("TextLabel")
+smooth_label.Size = UDim2.new(0, 240, 0, 20)
+smooth_label.Position = UDim2.new(0, 10, 0, 240)
+smooth_label.BackgroundTransparency = 1
+smooth_label.Text = "Aim Smooth: " .. string.format("%.2f", Config.aim_smooth)
+smooth_label.TextColor3 = Color3.fromRGB(200, 200, 220)
+smooth_label.Font = Enum.Font.Gotham
+smooth_label.TextSize = 12
+smooth_label.TextXAlignment = Enum.TextXAlignment.Left
+smooth_label.Parent = Frame
+
+local smooth_slider = Instance.new("TextButton")
+smooth_slider.Size = UDim2.new(0, 240, 0, 8)
+smooth_slider.Position = UDim2.new(0, 10, 0, 262)
+smooth_slider.BackgroundColor3 = Color3.fromRGB(60, 60, 75)
+smooth_slider.Parent = Frame
+
+local smooth_fill = Instance.new("Frame")
+smooth_fill.Size = UDim2.new(Config.aim_smooth, 0, 1, 0)
+smooth_fill.BackgroundColor3 = Color3.fromRGB(80, 160, 255)
+smooth_fill.BorderSizePixel = 0
+smooth_fill.Parent = smooth_slider
+
+smooth_slider.MouseButton1Click:Connect(function()
+    local mx = UserInputService:GetMouseLocation().X
+    local abs = smooth_slider.AbsolutePosition.X
+    local w = smooth_slider.AbsoluteSize.X
+    Config.aim_smooth = math.clamp((mx - abs) / w, 0.05, 0.95)
+    smooth_label.Text = "Aim Smooth: " .. string.format("%.2f", Config.aim_smooth)
+    smooth_fill.Size = UDim2.new(Config.aim_smooth, 0, 1, 0)
+end)
+
+local key_btn = Instance.new("TextButton")
+key_btn.Size = UDim2.new(0, 240, 0, 24)
+key_btn.Position = UDim2.new(0, 10, 0, 280)
+key_btn.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+key_btn.TextColor3 = Color3.fromRGB(200, 200, 220)
+key_btn.Font = Enum.Font.Gotham
+key_btn.TextSize = 11
+key_btn.Text = "Aim Key: Right Mouse (click to change)"
+key_btn.Parent = Frame
+
+local listening = false
+key_btn.MouseButton1Click:Connect(function()
+    listening = true
+    key_btn.Text = "Press any mouse button..."
+end)
+
+UserInputService.InputBegan:Connect(function(input, gp)
+    if listening and input.UserInputType == Enum.UserInputType.MouseButton1
+        or listening and input.UserInputType == Enum.UserInputType.MouseButton2 then
+        Config.aim_key = input.UserInputType
+        listening = false
+        key_btn.Text = "Aim Key: " .. input.UserInputType.Name
+    end
+end)
+
+-- ===== LOOP =====
+local acc = 0
+RunService.RenderStepped:Connect(function(dt)
+    acc = acc + dt
+    if Config.esp_enabled then
+        if acc >= Config.esp_refresh then
+            refresh_roles()
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LocalPlayer then
+                    draw_esp(p)
+                end
+            end
+            acc = 0
+        end
+        update_esp()
+    else
+        for p in pairs(EspObjects) do clear_esp(p) end
+    end
+    aim_step()
+end)
+
+Players.PlayerRemoving:Connect(function(p) clear_esp(p); RoleCache[p] = nil end)
